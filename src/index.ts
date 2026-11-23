@@ -2,19 +2,19 @@ import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
-  Client, Events, GatewayIntentBits, MessageFlags, Partials,
+  ApplicationCommandType, Client, Events, GatewayIntentBits, MessageFlags, Partials,
   type MessageReaction, type PartialMessageReaction, type PartialUser, type User,
 } from 'discord.js';
 import { readConfig } from './config.js';
-import { commandDefinitions, handleCommand, type CommandContext } from './commands.js';
+import { commandDefinitions, handleCommand, retiredCommandNames, type CommandContext } from './commands.js';
 import { errorMessage, reactionKey } from './domain.js';
-import { assertChannelPermissions, DiscordPanelGateway, sendSchedule, textChannel } from './discord.js';
+import { assertChannelPermissions, DiscordPanelGateway, hasDiscordCode, sendSchedule, textChannel } from './discord.js';
 import { RoleService } from './roles.js';
 import { Scheduler } from './scheduler.js';
 import { Store } from './store.js';
-import { MusicService } from './music.js';
-import { DiscordMusicPlayback, musicChannel } from './music-voice.js';
-import { YouTubeSource } from './youtube.js';
+import { loadEnvironment } from './environment.js';
+import { ChannelCleaner } from './channel-cleaner.js';
+import { DiscordChannelClearGateway } from './channel-clear-discord.js';
 
 const info = (message: string): void => console.log(`[${new Date().toISOString()}] ${message}`);
 const log = (message: string): void => console.error(`[${new Date().toISOString()}] ${message}`);
@@ -29,18 +29,21 @@ async function main(): Promise<void> {
   const startedAt = performance.now();
   info('[초기화] 봇 시작');
   const finishConfig = beginInitializationStep('환경 변수 로드');
+  const environment = loadEnvironment();
+  info(`[초기화] 실행 환경: ${environment.environment} | 환경 파일: ${environment.envFile}`);
   const config = readConfig();
   finishConfig();
 
   const finishDatabase = beginInitializationStep('SQLite DB 초기화');
   const dataDirectory = resolve('data');
   mkdirSync(dataDirectory, { recursive: true });
-  const store = new Store(resolve(dataDirectory, 'bot.sqlite'));
+  const store = new Store(resolve(dataDirectory, environment.databaseFile));
+  info(`[초기화] DB: ${resolve(dataDirectory, environment.databaseFile)}`);
   finishDatabase();
 
   const finishClient = beginInitializationStep('Discord 클라이언트 생성');
   const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.GuildVoiceStates],
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMessageReactions],
     // Old messages and uncached users must still emit reaction removal events after restart.
     partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
     allowedMentions: { parse: [] },
@@ -50,7 +53,7 @@ async function main(): Promise<void> {
   let context: CommandContext | undefined;
   let roles: RoleService | undefined;
   let scheduler: Scheduler | undefined;
-  let music: MusicService | undefined;
+  let cleaner: ChannelCleaner | undefined;
   let repairTimer: NodeJS.Timeout | undefined;
   let startup: Promise<void> | undefined;
   let closing = false;
@@ -65,8 +68,7 @@ async function main(): Promise<void> {
     deadline.unref();
     try {
       await startup?.catch(() => undefined);
-      // Abort metadata retrieval and streaming before waiting for music commands.
-      await Promise.all([scheduler?.stop(), music?.close()]);
+      await Promise.all([scheduler?.stop(), cleaner?.stop()]);
       await Promise.allSettled(commandsInFlight);
       await roles?.idle();
       await client.destroy();
@@ -102,11 +104,30 @@ async function main(): Promise<void> {
     // Upsert only this bot's commands; do not bulk-delete unrelated commands.
     await Promise.all(commandDefinitions.map(definition => guild.commands.create(definition.toJSON())));
     finishCommands();
+    const finishLegacyCommands = beginInitializationStep('폐기된 명령어·안내 메시지 정리');
+    const registered = await guild.commands.fetch();
+    await Promise.all(registered.filter(command => command.type === ApplicationCommandType.ChatInput
+      && retiredCommandNames.has(command.name)).map(command => command.delete()));
+    for (const retired of store.retiredMessages(guild.id)) {
+      try {
+        const channel = await guild.channels.fetch(retired.channelId, { force: true });
+        if (channel?.isTextBased() && channel.guildId === guild.id) {
+          const message = await channel.messages.fetch(retired.messageId);
+          if (message.author.id === readyClient.user.id) await message.delete();
+        }
+        store.forgetRetiredMessage(retired.messageId);
+      } catch (error) {
+        if (hasDiscordCode(error, 10003, 10008)) store.forgetRetiredMessage(retired.messageId);
+        else log(`폐기된 안내 메시지 정리 실패 (다음 시작 시 재시도): ${errorMessage(error)}`);
+      }
+    }
+    finishLegacyCommands();
     if (closing) return;
 
     const finishPanel = beginInitializationStep('역할 안내 메시지 동기화');
     roles = new RoleService(store, guild.id, roleChannel.id, new DiscordPanelGateway(readyClient, roleChannel), log);
-    context = { store, roles, guild, scheduleChannel };
+    cleaner = new ChannelCleaner(store, guild.id, new DiscordChannelClearGateway(guild), info, environment.environment);
+    context = { store, roles, guild, scheduleChannel, cleaner };
     let panelReady = false;
     try {
       await roles.ensurePanel();
@@ -135,30 +156,13 @@ async function main(): Promise<void> {
     scheduler.start();
     finishScheduler();
 
-    if (config.music) {
-      const finishMusic = beginInitializationStep('음악 실행 환경 확인 및 DB 재생목록 복원');
-      const source = new YouTubeSource(config.music, log);
-      try {
-        await source.check();
-        await musicChannel(readyClient, guild.id, config.music);
-        const djRole = await guild.roles.fetch(config.music.djRoleId);
-        if (!djRole || djRole.id === guild.id) throw new Error('MUSIC_DJ_ROLE_ID는 @everyone 이외의 서버 역할이어야 합니다.');
-        if (closing) return;
-        const playback = new DiscordMusicPlayback(readyClient, guild.id, config.music, source, log);
-        music = new MusicService(store, guild.id, source, playback, info);
-        context.music = music;
-        context.musicDjRoleId = config.music.djRoleId;
-        await music.resume();
-        info(`[음악] DB 재생목록 복원 | ${store.musicTracks(guild.id).length}곡 | 음성채널: ${config.music.voiceChannelId}`);
-        finishMusic();
-      } catch (error) {
-        log(`음악 초기화 점검 실패 (DB 재생목록 보존): ${errorMessage(error)}`);
-      }
-      if (closing) return;
-    } else info('[초기화] 음악 기능 비활성화 | MUSIC_VOICE_CHANNEL_ID·MUSIC_DJ_ROLE_ID 미설정');
+    const finishCleaner = beginInitializationStep(`채널 비우기 스케줄러 설정 (${cleaner.scheduleLabel})`);
+    cleaner.start();
+    info(`[채널 비우기] 등록 채널: ${store.clearChannels(guild.id).length}개`);
+    finishCleaner();
 
     const panelStatus = panelReady ? '동기화 완료' : '복구 대기 (30초 간격)';
-    info(`${readyClient.user.tag} 준비 완료 | 서버: ${guild.name} | 시간대: Asia/Seoul | 역할 안내 메시지: ${panelStatus} | 음악: ${music ? '활성화' : '비활성화'} | 초기화 소요: ${Math.round(performance.now() - startedAt)}ms`);
+    info(`${readyClient.user.tag} 준비 완료 | 환경: ${environment.environment} | 서버: ${guild.name} | 시간대: Asia/Seoul | 역할 안내 메시지: ${panelStatus} | 채널 비우기: ${cleaner.scheduleLabel} | 초기화 소요: ${Math.round(performance.now() - startedAt)}ms`);
   }
 
   client.once(Events.ClientReady, readyClient => {
@@ -178,7 +182,8 @@ async function main(): Promise<void> {
         .catch(error => log(`초기화 안내 실패: ${errorMessage(error)}`));
       return;
     }
-    const pending = handleCommand(interaction, context).catch(error => log(`명령어 처리 실패: ${errorMessage(error)}`));
+    const pending = handleCommand(interaction, context)
+      .catch(error => log(`인터랙션 처리 실패: ${errorMessage(error)}`));
     commandsInFlight.add(pending);
     void pending.finally(() => commandsInFlight.delete(pending));
   });
@@ -200,7 +205,8 @@ async function main(): Promise<void> {
   client.on(Events.MessageReactionRemove, (value, user) => reaction(value, user, false));
 
   function deletedMessage(id: string, guildId: string | null): void {
-    if (closing || !roles || !guildId) return;
+    if (closing || !guildId) return;
+    if (!roles) return;
     const panel = store.panel(guildId);
     // Ignore our own deletion when moving the panel to another configured channel.
     if (!panel || panel.dirty || panel.messageId !== id) return;

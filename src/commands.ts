@@ -1,5 +1,5 @@
 import {
-  MessageFlags, PermissionFlagsBits, SlashCommandBuilder,
+  ChannelType, MessageFlags, PermissionFlagsBits, SlashCommandBuilder,
   type ChatInputCommandInteraction, type Guild,
 } from 'discord.js';
 import {
@@ -9,8 +9,11 @@ import {
 import { assignableRole, mentionRole, usableEmoji, type BotChannel } from './discord.js';
 import { RoleService } from './roles.js';
 import { Store } from './store.js';
-import { executeMusicCommand, musicCommandDefinitions, musicCommandNames, type MusicCommandContext } from './music-commands.js';
-import { MusicUnavailableError } from './music-domain.js';
+import type { ChannelCleaner } from './channel-cleaner.js';
+
+// Retained only to unregister commands deployed by older releases.
+export const retiredCommandNames = new Set(['재생', '다음곡', '재생목록', '재생목록삭제', '재생목록전체삭제']);
+const clearCommands = new Set(['채널비우기등록', '채널비우기해제', '채널비우기목록']);
 
 function command(name: string, description: string, ownerOnly = false): SlashCommandBuilder {
   return new SlashCommandBuilder().setName(name).setDescription(description)
@@ -51,26 +54,35 @@ export const commandDefinitions = [
   new SlashCommandBuilder().setName('lsroleemoji').setDescription('선택 가능한 이모지·역할 목록을 확인합니다.'),
   roleOptions(indexOption(command('modroleemoji', '이모지·역할 설정을 수정합니다. (서버 소유자 전용)', true)), false),
   indexOption(command('rmroleemoji', '이모지·역할 설정을 삭제합니다. (서버 소유자 전용)', true)),
-  ...musicCommandDefinitions,
+  new SlashCommandBuilder().setName('채널비우기등록').setDescription('메시지를 자동으로 모두 삭제할 채널을 등록합니다.')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addChannelOption(option => option.setName('채널').setDescription('자동으로 비울 채널').setRequired(true)
+      .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)),
+  new SlashCommandBuilder().setName('채널비우기해제').setDescription('채널의 메시지 자동 삭제를 해제합니다.')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addChannelOption(option => option.setName('채널').setDescription('자동 삭제를 해제할 채널').setRequired(true)
+      .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)),
+  new SlashCommandBuilder().setName('채널비우기목록').setDescription('메시지를 자동으로 비우는 채널 목록과 실행 주기를 확인합니다.')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 ];
 
 const names = new Set(commandDefinitions.map(definition => definition.name));
 const roleMutations = new Set(['addroleemoji', 'modroleemoji', 'rmroleemoji']);
 
-export function canRunCommand(name: string, owner: boolean, manageGuild: boolean): boolean {
+export function canRunCommand(name: string, owner: boolean, manageGuild: boolean, administrator = false): boolean {
   if (!names.has(name)) return false;
+  if (clearCommands.has(name)) return owner || administrator;
   if (roleMutations.has(name)) return owner;
-  // Music mutations enforce requester/DJ permissions against the selected track.
-  if (musicCommandNames.has(name)) return true;
   if (name === 'lsroleemoji') return true;
   return owner || manageGuild;
 }
 
-export interface CommandContext extends MusicCommandContext {
+export interface CommandContext {
   store: Store;
   roles: RoleService;
   guild: Guild;
   scheduleChannel: BotChannel;
+  cleaner: ChannelCleaner;
 }
 
 function schedulePatch(interaction: ChatInputCommandInteraction): Partial<ScheduleInput> {
@@ -104,10 +116,26 @@ const panelResult = (updated: boolean): string => updated
   : '\n설정은 저장됐지만 안내 메시지를 갱신하지 못했습니다. 30초마다 자동 재시도합니다. 갱신 전까지 반응 처리가 중지됩니다.';
 
 async function execute(interaction: ChatInputCommandInteraction, ctx: CommandContext): Promise<string[]> {
-  if (musicCommandNames.has(interaction.commandName)) return executeMusicCommand(interaction, ctx);
-  const { store, guild, roles, scheduleChannel } = ctx;
+  const { store, guild, roles, scheduleChannel, cleaner } = ctx;
   const guildId = guild.id;
   switch (interaction.commandName) {
+    case '채널비우기등록': {
+      const channelId = interaction.options.getChannel('채널', true).id;
+      const added = await cleaner.register(channelId);
+      return [added
+        ? `<#${channelId}>을 등록했습니다. ${cleaner.firstRunLabel} 고정 메시지를 포함한 모든 기존 메시지를 삭제합니다.\n실행 주기: ${cleaner.scheduleLabel}`
+        : `<#${channelId}>은 이미 등록된 채널입니다.`];
+    }
+    case '채널비우기해제': {
+      const channelId = interaction.options.getChannel('채널', true).id;
+      return [cleaner.unregister(channelId)
+        ? `<#${channelId}>의 자동 삭제를 해제했습니다.` : `<#${channelId}>은 등록된 채널이 아닙니다.`];
+    }
+    case '채널비우기목록': {
+      const channels = store.clearChannels(guildId);
+      return [`실행 주기: ${cleaner.scheduleLabel}`, ...(channels.length
+        ? channels.map(channel => `<#${channel.channelId}>`) : ['등록된 채널이 없습니다.'])];
+    }
     case 'addschedule': {
       const input: ScheduleInput = {
         day: interaction.options.getInteger('day', true),
@@ -168,11 +196,15 @@ export async function handleCommand(interaction: ChatInputCommandInteraction, ct
     if (!interaction.inGuild() || interaction.guildId !== ctx.guild.id) throw new UserError('설정된 서버에서만 사용할 수 있습니다.');
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     // Fetch the current owner; Discord command visibility alone is not authorization.
-    const guild = roleMutations.has(interaction.commandName) ? await ctx.guild.fetch() : ctx.guild;
+    const clearing = clearCommands.has(interaction.commandName);
+    const guild = roleMutations.has(interaction.commandName) || clearing ? await ctx.guild.fetch() : ctx.guild;
+    const administrator = clearing
+      ? (await guild.members.fetch({ user: interaction.user.id, force: true })).permissions.has(PermissionFlagsBits.Administrator)
+      : false;
     if (!canRunCommand(interaction.commandName, interaction.user.id === guild.ownerId,
-      interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ?? false)) {
+      interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ?? false, administrator)) {
       throw new UserError(roleMutations.has(interaction.commandName)
-        ? '서버 소유자만 역할 설정을 변경할 수 있습니다.' : '서버 관리 권한이 필요합니다.');
+        ? '서버 소유자만 역할 설정을 변경할 수 있습니다.' : clearing ? '관리자 권한이 필요합니다.' : '서버 관리 권한이 필요합니다.');
     }
     const pages = messagePages(await execute(interaction, { ...ctx, guild }));
     await interaction.editReply({ content: pages[0]!, allowedMentions: { parse: [] } });
@@ -181,9 +213,7 @@ export async function handleCommand(interaction: ChatInputCommandInteraction, ct
     }
   } catch (error) {
     if (!(error instanceof UserError)) console.error(`명령어 ${interaction.commandName} 실패: ${errorMessage(error)}`);
-    const content = error instanceof UserError ? error.message
-      : error instanceof MusicUnavailableError ? '음악 실행 환경을 사용할 수 없습니다. 서버 운영자가 로그와 yt-dlp·FFmpeg 설치를 확인해야 합니다.'
-        : '처리하지 못했습니다. 봇 권한 및 서버 로그를 확인하세요.';
+    const content = error instanceof UserError ? error.message : '처리하지 못했습니다. 봇 권한 및 서버 로그를 확인하세요.';
     try {
       if (interaction.deferred || interaction.replied) await interaction.editReply({ content, allowedMentions: { parse: [] } });
       else await interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });

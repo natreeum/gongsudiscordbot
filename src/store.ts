@@ -4,11 +4,22 @@ import {
   type PanelState, type RoleEmoji, type RoleEmojiInput,
   type Schedule, type ScheduleInput,
 } from './domain.js';
-import { MAX_MUSIC_TRACKS, type MusicMetadata, type MusicTrack } from './music-domain.js';
+
+export interface ClearChannel {
+  id: number;
+  guildId: string;
+  channelId: string;
+  createdAt: number;
+}
+
+export interface RetiredMessage {
+  guildId: string;
+  channelId: string;
+  messageId: string;
+}
 
 const scheduleColumns = 'id, guild_id AS guildId, day, hour, minute, content, role_id AS roleId';
 const roleColumns = 'id, guild_id AS guildId, emoji_key AS emojiKey, emoji_display AS emojiDisplay, emoji_reaction AS emojiReaction, role_id AS roleId';
-const musicColumns = 'id, guild_id AS guildId, url, title, duration, requested_by AS requestedBy, status';
 
 export class Store {
   private readonly db: DatabaseSync;
@@ -57,19 +68,32 @@ export class Store {
         message_id TEXT NOT NULL,
         mappings_json TEXT NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS music_tracks (
+      CREATE TABLE IF NOT EXISTS clear_channels (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         guild_id TEXT NOT NULL,
-        url TEXT NOT NULL,
-        title TEXT NOT NULL,
-        duration INTEGER NOT NULL CHECK (duration > 0),
-        requested_by TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'playing'))
+        channel_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE (guild_id, channel_id)
       );
-      CREATE INDEX IF NOT EXISTS music_queue ON music_tracks(guild_id, status, id);
-      CREATE UNIQUE INDEX IF NOT EXISTS music_current ON music_tracks(guild_id) WHERE status = 'playing';
+      CREATE TABLE IF NOT EXISTS clear_channel_runs (
+        guild_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        occurrence TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'claimed',
+        deleted_count INTEGER NOT NULL DEFAULT 0,
+        detail TEXT,
+        PRIMARY KEY (guild_id, channel_id, occurrence)
+      );
+      CREATE TABLE IF NOT EXISTS retired_messages (
+        guild_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        message_id TEXT PRIMARY KEY
+      );
     `);
-    try { this.migrateSchedules(); }
+    try {
+      this.migrateSchedules();
+      this.removeRetiredTables();
+    }
     catch (error) {
       this.db.close();
       throw error;
@@ -77,6 +101,26 @@ export class Store {
   }
 
   close(): void { this.db.close(); }
+
+  private removeRetiredTables(): void {
+    this.transaction(() => {
+      if (this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'music_settings'").get()) {
+        this.db.exec(`INSERT OR IGNORE INTO retired_messages (guild_id, channel_id, message_id)
+          SELECT guild_id, channel_id, message_id FROM music_settings
+          WHERE channel_id IS NOT NULL AND message_id IS NOT NULL`);
+      }
+      this.db.exec('DROP TABLE IF EXISTS music_tracks; DROP TABLE IF EXISTS music_settings;');
+    });
+  }
+
+  retiredMessages(guildId: string): RetiredMessage[] {
+    return this.db.prepare('SELECT guild_id AS guildId, channel_id AS channelId, message_id AS messageId FROM retired_messages WHERE guild_id = ?')
+      .all(guildId) as unknown as RetiredMessage[];
+  }
+
+  forgetRetiredMessage(messageId: string): void {
+    this.db.prepare('DELETE FROM retired_messages WHERE message_id = ?').run(messageId);
+  }
 
   private migrateSchedules(): void {
     this.transaction(() => {
@@ -162,43 +206,34 @@ export class Store {
       .run(id, occurrence).changes === 1;
   }
 
-  musicTracks(guildId: string): MusicTrack[] {
-    return this.db.prepare(`SELECT ${musicColumns} FROM music_tracks WHERE guild_id = ? ORDER BY CASE status WHEN 'playing' THEN 0 ELSE 1 END, id`)
-      .all(guildId) as unknown as MusicTrack[];
+  clearChannels(guildId: string): ClearChannel[] {
+    return this.db.prepare('SELECT id, guild_id AS guildId, channel_id AS channelId, created_at AS createdAt FROM clear_channels WHERE guild_id = ? ORDER BY id')
+      .all(guildId) as unknown as ClearChannel[];
   }
 
-  addMusicTrack(guildId: string, requestedBy: string, metadata: MusicMetadata): MusicTrack {
-    return this.transaction(() => {
-      if (this.musicTracks(guildId).length >= MAX_MUSIC_TRACKS) {
-        throw new UserError(`재생 중인 곡을 포함해 최대 ${MAX_MUSIC_TRACKS}곡까지 등록할 수 있습니다.`);
-      }
-      if (!metadata.title.trim() || !Number.isSafeInteger(metadata.duration) || metadata.duration <= 0) {
-        throw new UserError('제목과 전체 재생시간을 확인할 수 있는 영상만 등록할 수 있습니다.');
-      }
-      const result = this.db.prepare('INSERT INTO music_tracks (guild_id, url, title, duration, requested_by) VALUES (?, ?, ?, ?, ?)')
-        .run(guildId, metadata.url, metadata.title, metadata.duration, requestedBy);
-      return this.db.prepare(`SELECT ${musicColumns} FROM music_tracks WHERE id = ?`)
-        .get(result.lastInsertRowid) as unknown as MusicTrack;
-    });
+  addClearChannel(guildId: string, channelId: string, now = Date.now()): boolean {
+    return this.db.prepare('INSERT OR IGNORE INTO clear_channels (guild_id, channel_id, created_at) VALUES (?, ?, ?)')
+      .run(guildId, channelId, now).changes === 1;
   }
 
-  claimMusicTrack(guildId: string): MusicTrack | undefined {
-    return this.transaction(() => {
-      const track = this.musicTracks(guildId)[0];
-      if (!track) return undefined;
-      if (track.status === 'queued') {
-        this.db.prepare("UPDATE music_tracks SET status = 'playing' WHERE guild_id = ? AND id = ?").run(guildId, track.id);
-      }
-      return { ...track, status: 'playing' };
-    });
+  removeClearChannel(guildId: string, channelId: string): boolean {
+    return this.db.prepare('DELETE FROM clear_channels WHERE guild_id = ? AND channel_id = ?')
+      .run(guildId, channelId).changes === 1;
   }
 
-  removeMusicTrack(guildId: string, id: number): void {
-    this.db.prepare('DELETE FROM music_tracks WHERE guild_id = ? AND id = ?').run(guildId, id);
+  isClearChannelActive(channel: ClearChannel): boolean {
+    return Boolean(this.db.prepare('SELECT id FROM clear_channels WHERE id = ? AND guild_id = ? AND channel_id = ?')
+      .get(channel.id, channel.guildId, channel.channelId));
   }
 
-  clearWaitingMusic(guildId: string): number {
-    return Number(this.db.prepare("DELETE FROM music_tracks WHERE guild_id = ? AND status = 'queued'").run(guildId).changes);
+  claimChannelClear(guildId: string, channelId: string, occurrence: string): boolean {
+    return this.db.prepare('INSERT OR IGNORE INTO clear_channel_runs (guild_id, channel_id, occurrence) VALUES (?, ?, ?)')
+      .run(guildId, channelId, occurrence).changes === 1;
+  }
+
+  finishChannelClear(guildId: string, channelId: string, occurrence: string, deletedCount: number, error?: string): void {
+    this.db.prepare('UPDATE clear_channel_runs SET status = ?, deleted_count = ?, detail = ? WHERE guild_id = ? AND channel_id = ? AND occurrence = ?')
+      .run(error === undefined ? 'completed' : 'failed', deletedCount, error?.slice(0, 1000) ?? null, guildId, channelId, occurrence);
   }
 
   finishSchedule(id: number, occurrence: string, error?: string): void {
