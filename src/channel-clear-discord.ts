@@ -32,9 +32,9 @@ export class DiscordChannelClearGateway implements ChannelClearGateway {
         }
       },
       async deleteMany(ids) { return (await channel.bulkDelete(ids)).size; },
-      async complete(count) {
+      async complete() {
         await channel.send({
-          content: `메시지 정리가 완료되었습니다. (${count}개 삭제)`,
+          content: '🧹✨ 채널 청소 끝! 반짝반짝 깨끗해졌어요 🫧',
           allowedMentions: { parse: [] }, flags: MessageFlags.SuppressNotifications,
         });
       },
