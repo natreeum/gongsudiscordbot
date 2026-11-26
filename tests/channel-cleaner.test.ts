@@ -289,7 +289,7 @@ test('Discord 어댑터는 현재 봇 권한을 확인하고 완료 안내의 �
   assert.equal(await channel.deleteOne('444444444444444444'), false);
   await channel.complete(12);
   assert.deepEqual(sent, {
-    content: '🧹✨ 채널 청소 끝! 반짝반짝 깨끗해졌어요 🫧',
+    content: '🧹✨ 채널 청소 끝! 반짝반짝 깨끗해졌어요 🫧 (12개 삭제)',
     allowedMentions: { parse: [] }, flags: MessageFlags.SuppressNotifications,
   });
 });
