@@ -15,6 +15,8 @@ import { Store } from './store.js';
 import { loadEnvironment } from './environment.js';
 import { ChannelCleaner } from './channel-cleaner.js';
 import { DiscordChannelClearGateway } from './channel-clear-discord.js';
+import { SECRET_LETTER_BUTTON, SECRET_LETTER_MODAL, SecretLetterService, secretLetterError } from './secret-letters.js';
+import { DiscordSecretLetterGateway, handleSecretLetter } from './secret-letter-discord.js';
 
 const info = (message: string): void => console.log(`[${new Date().toISOString()}] ${message}`);
 const log = (message: string): void => console.error(`[${new Date().toISOString()}] ${message}`);
@@ -54,6 +56,7 @@ async function main(): Promise<void> {
   let roles: RoleService | undefined;
   let scheduler: Scheduler | undefined;
   let cleaner: ChannelCleaner | undefined;
+  let letters: SecretLetterService | undefined;
   let repairTimer: NodeJS.Timeout | undefined;
   let startup: Promise<void> | undefined;
   let closing = false;
@@ -71,6 +74,7 @@ async function main(): Promise<void> {
       await Promise.all([scheduler?.stop(), cleaner?.stop()]);
       await Promise.allSettled(commandsInFlight);
       await roles?.idle();
+      await letters?.idle();
       await client.destroy();
       store.close();
       info('봇을 종료했습니다.');
@@ -126,7 +130,9 @@ async function main(): Promise<void> {
 
     const finishPanel = beginInitializationStep('역할 안내 메시지 동기화');
     roles = new RoleService(store, guild.id, roleChannel.id, new DiscordPanelGateway(readyClient, roleChannel), log);
-    cleaner = new ChannelCleaner(store, guild.id, new DiscordChannelClearGateway(guild), info, environment.environment);
+    const protectedChannels = new Set(config.secretLetters
+      ? [config.secretLetters.channelId, config.secretLetters.adminsChannelId] : []);
+    cleaner = new ChannelCleaner(store, guild.id, new DiscordChannelClearGateway(guild), info, environment.environment, protectedChannels);
     context = { store, roles, guild, scheduleChannel, cleaner };
     let panelReady = false;
     try {
@@ -137,13 +143,31 @@ async function main(): Promise<void> {
     catch (error) { log(`역할 안내 메시지 초기화 실패 (자동 재시도 예정): ${errorMessage(error)}`); }
     if (closing) return;
 
-    const finishRepair = beginInitializationStep('역할 안내 메시지 복구 타이머 설정 (30초 간격)');
+    if (config.secretLetters) {
+      const finishLetters = beginInitializationStep('비밀 편지 채널 권한 확인 및 안내 메시지 동기화');
+      const { channelId, adminsChannelId } = config.secretLetters;
+      letters = new SecretLetterService(store, guild.id, channelId, adminsChannelId,
+        new DiscordSecretLetterGateway(guild, channelId, adminsChannelId), info);
+      letters.recoverInterrupted();
+      try {
+        await letters.ensurePanel();
+        finishLetters();
+      } catch (error) { log(`비밀 편지 초기화 실패 (30초마다 재시도): ${secretLetterError(error)}`); }
+      for (const target of store.clearChannels(guild.id)) {
+        if (protectedChannels.has(target.channelId)) info(`[채널 비우기] 비밀 편지 보호로 실행 제외 | 채널: ${target.channelId}`);
+      }
+    } else info('[초기화] 비밀 편지: 비활성화 (환경 변수 미설정)');
+    if (closing) return;
+
+    const finishRepair = beginInitializationStep('역할·비밀 편지 안내 메시지 복구 타이머 설정 (30초 간격)');
     let repairing = false;
     repairTimer = setInterval(() => {
       if (closing || repairing || !roles) return;
       repairing = true;
-      void roles.ensurePanel()
-        .catch(error => log(`역할 안내 메시지 복구 실패: ${errorMessage(error)}`))
+      void Promise.all([
+        roles.ensurePanel().catch(error => log(`역할 안내 메시지 복구 실패: ${errorMessage(error)}`)),
+        letters?.ensurePanel().catch(error => log(`비밀 편지 안내 메시지 복구 실패: ${secretLetterError(error)}`)),
+      ])
         .finally(() => { repairing = false; });
     }, 30_000);
     finishRepair();
@@ -162,7 +186,8 @@ async function main(): Promise<void> {
     finishCleaner();
 
     const panelStatus = panelReady ? '동기화 완료' : '복구 대기 (30초 간격)';
-    info(`${readyClient.user.tag} 준비 완료 | 환경: ${environment.environment} | 서버: ${guild.name} | 시간대: Asia/Seoul | 역할 안내 메시지: ${panelStatus} | 채널 비우기: ${cleaner.scheduleLabel} | 초기화 소요: ${Math.round(performance.now() - startedAt)}ms`);
+    const letterStatus = letters ? letters.ready ? '동기화 완료' : '복구 대기 (30초 간격)' : '비활성화';
+    info(`${readyClient.user.tag} 준비 완료 | 환경: ${environment.environment} | 서버: ${guild.name} | 시간대: Asia/Seoul | 역할 안내 메시지: ${panelStatus} | 비밀 편지: ${letterStatus} | 채널 비우기: ${cleaner.scheduleLabel} | 초기화 소요: ${Math.round(performance.now() - startedAt)}ms`);
   }
 
   client.once(Events.ClientReady, readyClient => {
@@ -176,7 +201,16 @@ async function main(): Promise<void> {
   });
 
   client.on(Events.InteractionCreate, interaction => {
-    if (closing || !interaction.isChatInputCommand()) return;
+    if (closing) return;
+    if ((interaction.isButton() && interaction.customId === SECRET_LETTER_BUTTON)
+      || (interaction.isModalSubmit() && interaction.customId === SECRET_LETTER_MODAL)) {
+      const pending = handleSecretLetter(interaction, letters, log)
+        .catch(error => log(`[비밀 편지] 처리 실패 | ${secretLetterError(error)}`));
+      commandsInFlight.add(pending);
+      void pending.finally(() => commandsInFlight.delete(pending));
+      return;
+    }
+    if (!interaction.isChatInputCommand()) return;
     if (!context) {
       void interaction.reply({ content: '봇 초기화 중입니다. 잠시 후 다시 시도하세요.', flags: MessageFlags.Ephemeral })
         .catch(error => log(`초기화 안내 실패: ${errorMessage(error)}`));
@@ -206,6 +240,9 @@ async function main(): Promise<void> {
 
   function deletedMessage(id: string, guildId: string | null): void {
     if (closing || !guildId) return;
+    if (letters && store.secretLetterPanel(guildId)?.messageId === id) {
+      void letters.ensurePanel().catch(error => log(`삭제된 비밀 편지 안내 메시지 복구 실패: ${secretLetterError(error)}`));
+    }
     if (!roles) return;
     const panel = store.panel(guildId);
     // Ignore our own deletion when moving the panel to another configured channel.

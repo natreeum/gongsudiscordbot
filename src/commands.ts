@@ -134,7 +134,8 @@ async function execute(interaction: ChatInputCommandInteraction, ctx: CommandCon
     case '채널비우기목록': {
       const channels = store.clearChannels(guildId);
       return [`실행 주기: ${cleaner.scheduleLabel}`, ...(channels.length
-        ? channels.map(channel => `<#${channel.channelId}>`) : ['등록된 채널이 없습니다.'])];
+        ? channels.map(channel => `<#${channel.channelId}>${cleaner.isProtected(channel.channelId) ? ' (비밀 편지 보호로 실행 제외)' : ''}`)
+        : ['등록된 채널이 없습니다.'])];
     }
     case 'addschedule': {
       const input: ScheduleInput = {

@@ -71,6 +71,7 @@ export class ChannelCleaner {
     private readonly gateway: ChannelClearGateway,
     private readonly log: (message: string) => void = console.log,
     private readonly environment: 'PROD' | 'DEV' = 'PROD',
+    private readonly protectedChannels: ReadonlySet<string> = new Set(),
   ) {}
 
   get scheduleLabel(): string {
@@ -81,8 +82,11 @@ export class ChannelCleaner {
     return this.environment === 'DEV' ? '다음 분부터' : '다음 05:00(한국 시간)부터';
   }
 
+  isProtected(channelId: string): boolean { return this.protectedChannels.has(channelId); }
+
   async register(channelId: string): Promise<boolean> {
     this.abort.signal.throwIfAborted();
+    if (this.protectedChannels.has(channelId)) throw new UserError('비밀 편지 채널과 관리자 수신 채널은 자동으로 비울 수 없습니다.');
     await this.gateway.open(channelId);
     this.abort.signal.throwIfAborted();
     return this.store.addClearChannel(this.guildId, channelId);
@@ -120,6 +124,7 @@ export class ChannelCleaner {
     const cutoff = new Date(`${occurrence}:00+09:00`);
     for (const target of this.store.clearChannels(this.guildId)) {
       if (this.abort.signal.aborted) return;
+      if (this.protectedChannels.has(target.channelId)) continue;
       // Newly registered channels start at the next scheduled cutoff.
       if (target.createdAt >= cutoff.getTime() || !this.store.isClearChannelActive(target)) continue;
       if (!this.store.claimChannelClear(this.guildId, target.channelId, occurrence)) continue;

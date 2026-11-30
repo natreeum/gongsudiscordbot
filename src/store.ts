@@ -18,6 +18,28 @@ export interface RetiredMessage {
   messageId: string;
 }
 
+export interface SecretLetterPanel {
+  guildId: string;
+  channelId: string;
+  messageId: string;
+}
+
+export interface SecretLetter {
+  id: number;
+  guildId: string;
+  interactionId: string;
+  authorId: string;
+  content: string;
+  createdAt: number;
+  adminsChannelId: string;
+  messageId: string | null;
+  status: 'pending' | 'sent' | 'failed' | 'unknown';
+}
+
+const letterColumns = `id, guild_id AS guildId, interaction_id AS interactionId,
+  author_id AS authorId, content, created_at AS createdAt, admins_channel_id AS adminsChannelId,
+  message_id AS messageId, status`;
+
 const scheduleColumns = 'id, guild_id AS guildId, day, hour, minute, content, role_id AS roleId';
 const roleColumns = 'id, guild_id AS guildId, emoji_key AS emojiKey, emoji_display AS emojiDisplay, emoji_reaction AS emojiReaction, role_id AS roleId';
 
@@ -89,6 +111,23 @@ export class Store {
         channel_id TEXT NOT NULL,
         message_id TEXT PRIMARY KEY
       );
+      CREATE TABLE IF NOT EXISTS secret_letter_panels (
+        guild_id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        message_id TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS secret_letters (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        interaction_id TEXT NOT NULL UNIQUE,
+        author_id TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        admins_channel_id TEXT NOT NULL,
+        message_id TEXT,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'failed', 'unknown'))
+      );
+      CREATE INDEX IF NOT EXISTS secret_letters_author ON secret_letters(guild_id, author_id, created_at);
     `);
     try {
       this.migrateSchedules();
@@ -101,6 +140,49 @@ export class Store {
   }
 
   close(): void { this.db.close(); }
+
+  secretLetterPanel(guildId: string): SecretLetterPanel | null {
+    return this.db.prepare('SELECT guild_id AS guildId, channel_id AS channelId, message_id AS messageId FROM secret_letter_panels WHERE guild_id = ?')
+      .get(guildId) as unknown as SecretLetterPanel | undefined ?? null;
+  }
+
+  saveSecretLetterPanel(panel: SecretLetterPanel): void {
+    this.db.prepare(`INSERT INTO secret_letter_panels (guild_id, channel_id, message_id) VALUES (?, ?, ?)
+      ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id, message_id = excluded.message_id`)
+      .run(panel.guildId, panel.channelId, panel.messageId);
+  }
+
+  secretLetter(guildId: string, interactionId: string): SecretLetter | null {
+    return this.db.prepare(`SELECT ${letterColumns} FROM secret_letters WHERE guild_id = ? AND interaction_id = ?`)
+      .get(guildId, interactionId) as unknown as SecretLetter | undefined ?? null;
+  }
+
+  reserveSecretLetter(input: Omit<SecretLetter, 'id' | 'messageId' | 'status'>): { letter: SecretLetter; created: boolean } {
+    return this.transaction(() => {
+      const previous = this.secretLetter(input.guildId, input.interactionId);
+      if (previous) {
+        if (previous.authorId !== input.authorId) throw new UserError('유효하지 않은 편지 제출입니다.');
+        return { letter: previous, created: false };
+      }
+      const recent = this.db.prepare('SELECT created_at FROM secret_letters WHERE guild_id = ? AND author_id = ? ORDER BY created_at DESC LIMIT 1')
+        .get(input.guildId, input.authorId);
+      const remaining = recent ? 60_000 - (input.createdAt - Number(recent.created_at)) : 0;
+      if (remaining > 0) throw new UserError(`편지는 60초마다 보낼 수 있어요. ${Math.ceil(remaining / 1000)}초 후 다시 시도해주세요.`);
+      this.db.prepare(`INSERT INTO secret_letters (guild_id, interaction_id, author_id, content, created_at, admins_channel_id)
+        VALUES (?, ?, ?, ?, ?, ?)`)
+        .run(input.guildId, input.interactionId, input.authorId, input.content, input.createdAt, input.adminsChannelId);
+      return { letter: this.secretLetter(input.guildId, input.interactionId)!, created: true };
+    });
+  }
+
+  finishSecretLetter(id: number, status: SecretLetter['status'], messageId: string | null = null): void {
+    this.db.prepare('UPDATE secret_letters SET status = ?, message_id = ? WHERE id = ?').run(status, messageId, id);
+  }
+
+  interruptSecretLetters(guildId: string): number {
+    return Number(this.db.prepare("UPDATE secret_letters SET status = 'unknown' WHERE guild_id = ? AND status = 'pending'")
+      .run(guildId).changes);
+  }
 
   private removeRetiredTables(): void {
     this.transaction(() => {

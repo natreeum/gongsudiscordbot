@@ -7,7 +7,7 @@
     "node": ">=24.17.0"
   },
   "scripts": {
-    "dev": "node --import tsx src/index.ts",
+    "dev": "node --import tsx src/index.ts --ENVIRONMENT=DEV",
     "build": "tsc -p tsconfig.build.json",
     "restart:forever": "npm run build && forever restart gongsu-bot",
     "start": "node dist/index.js",
